@@ -1,0 +1,100 @@
+# .github/workflows/clean-zips.yml
+# Deletes old zips from zips/<addon>/ in one go, from the Actions tab (Run workflow).
+# It ALWAYS keeps, for each add-on:
+#   - the last N versions (N = "keep", 5 by default)
+#   - the version in addons.xml (what repository.luc_repo installs: luc_kodi 1.0.77 on purpose)
+#   - the version in luc_kodi_update.json (what the luc_kodi updater offers)
+#   - addon.xml, icon.png and fanart.jpg (only .zip files are ever touched)
+# With "dry_run" ticked (the default) it only lists what it would delete and changes nothing.
+# The deleted zips stay in the git history.
+name: Clean old zips
+
+on:
+  workflow_dispatch:
+    inputs:
+      keep:
+        description: 'Versions to keep per add-on (the newest ones)'
+        default: '5'
+        required: true
+      dry_run:
+        description: 'Only list, delete nothing'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: clean-zips
+  cancel-in-progress: false
+
+jobs:
+  clean:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out without downloading the zips
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+          filter: blob:none
+          lfs: false
+          sparse-checkout: |
+            /addons.xml
+            /luc_kodi_update.json
+          sparse-checkout-cone-mode: false
+
+      - name: Choose the zips to delete
+        env:
+          KEEP: ${{ github.event.inputs.keep }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, re, subprocess
+          keep = max(1, int(os.environ.get('KEEP') or 5))
+          files = subprocess.run(['git', 'ls-files', 'zips/'], capture_output=True, text=True, check=True).stdout.split()
+          protect = {}
+          try:
+              x = open('addons.xml', encoding='utf-8').read()
+              for m in re.finditer(r'<addon\b[^>]*?\bid="([^"]+)"[^>]*?\bversion="([^"]+)"', x):
+                  protect.setdefault(m.group(1), set()).add(m.group(2))
+          except OSError:
+              pass
+          try:
+              j = json.load(open('luc_kodi_update.json', encoding='utf-8'))
+              protect.setdefault(j.get('addon') or 'plugin.video.luc_kodi', set()).add(str(j['version']))
+          except (OSError, ValueError, KeyError):
+              pass
+          def vkey(v):
+              return tuple(int(p) if p.isdigit() else 0 for p in re.split(r'[.\-]', v))
+          groups = {}
+          for f in files:
+              m = re.match(r'^zips/([^/]+)/\1-(\d[\w.\-]*)\.zip$', f)
+              if m:
+                  groups.setdefault(m.group(1), []).append((m.group(2), f))
+          delete = []
+          for addon, items in sorted(groups.items()):
+              items.sort(key=lambda t: vkey(t[0]))
+              newest = {v for v, _ in items[-keep:]}
+              keepset = newest | protect.get(addon, set())
+              gone = [f for v, f in items if v not in keepset]
+              kept = sorted((v for v, _ in items if v in keepset), key=vkey)
+              print('%s: %d zips, keeps %s, deletes %d' % (addon, len(items), ', '.join(kept), len(gone)))
+              delete += gone
+          open('to_delete.txt', 'w').write('\n'.join(delete) + ('\n' if delete else ''))
+          print('TOTAL to delete: %d' % len(delete))
+          EOF
+
+      - name: List (dry run)
+        if: ${{ github.event.inputs.dry_run == 'true' }}
+        run: |
+          cat to_delete.txt
+          echo "Dry run, nothing was deleted."
+
+      - name: Delete and commit
+        if: ${{ github.event.inputs.dry_run != 'true' }}
+        run: |
+          if [ ! -s to_delete.txt ]; then echo "Nothing to delete."; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898699+github-actions[bot]@users.noreply.github.com"
+          xargs -a to_delete.txt git rm --cached --sparse --quiet --
+          git commit -q -m "Clean old zips: $(wc -l < to_delete.txt) deleted, newest ${{ github.event.inputs.keep }} per add-on kept"
+          git push
