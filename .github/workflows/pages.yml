@@ -1,0 +1,59 @@
+# .github/workflows/pages.yml
+# Publishes ONLY the web page of luc_repo (index.html, assets/ and repo/, about 11 MB) to GitHub Pages.
+# The zips/ folder (more than 3 GB) stays out of Pages: Kodi (repository.luc_repo) and the luc_kodi
+# updater download everything from raw.githubusercontent.com, which does not depend on Pages.
+name: Deploy web page
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'index.html'
+      - 'assets/**'
+      - 'repo/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Check out only the web page
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          lfs: false
+          sparse-checkout: |
+            /index.html
+            /assets/
+            /repo/
+          sparse-checkout-cone-mode: false
+
+      - name: Build the site folder
+        run: |
+          mkdir _site
+          cp index.html _site/
+          cp -r assets repo _site/
+          touch _site/.nojekyll
+          du -sh _site
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - id: deployment
+        uses: actions/deploy-pages@v4
